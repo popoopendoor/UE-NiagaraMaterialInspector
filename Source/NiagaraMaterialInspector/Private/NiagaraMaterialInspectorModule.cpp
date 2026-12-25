@@ -1,0 +1,638 @@
+#include "DetailCategoryBuilder.h"
+#include "DetailLayoutBuilder.h"
+#include "DetailWidgetRow.h"
+#include "EditorSupportDelegates.h"
+#include "Engine/Texture.h"
+#include "FileHelpers.h"
+#include "IDetailChildrenBuilder.h"
+#include "IDetailCustomization.h"
+#include "IDetailGroup.h"
+#include "IDetailPropertyRow.h"
+#include "IPropertyTypeCustomization.h"
+#include "IPropertyUtilities.h"
+#include "MaterialEditor/DEditorMaterialLayersParameterValue.h"
+#include "MaterialEditor/DEditorParameterValue.h"
+#include "MaterialEditor/DEditorScalarParameterValue.h"
+#include "MaterialEditor/DEditorTextureParameterValue.h"
+#include "MaterialEditor/DEditorVectorParameterValue.h"
+#include "MaterialEditor/MaterialEditorInstanceConstant.h"
+#include "MaterialEditorModule.h"
+#include "MaterialPropertyHelpers.h"
+#include "Materials/Material.h"
+#include "Materials/MaterialExpressionTextureSampleParameter.h"
+#include "Materials/MaterialInstanceConstant.h"
+#include "Misc/ConfigCacheIni.h"
+#include "Misc/TransactionObjectEvent.h"
+#include "NiagaraDecalRendererProperties.h"
+#include "NiagaraMeshRendererProperties.h"
+#include "NiagaraRibbonRendererProperties.h"
+#include "NiagaraSpriteRendererProperties.h"
+#include "ObjectEditorUtils.h"
+#include "PropertyCustomizationHelpers.h"
+#include "PropertyEditorModule.h"
+#include "PropertyHandle.h"
+#include "RenderUtils.h"
+#include "ThumbnailRendering/ThumbnailManager.h"
+#include "UObject/StrongObjectPtr.h"
+#include "Widgets/Images/SImage.h"
+#include "Widgets/Input/SButton.h"
+#include "Widgets/SBoxPanel.h"
+#include "Widgets/Text/STextBlock.h"
+
+namespace NiagaraMaterialInspector
+{
+constexpr TCHAR ExpandedSection[] = TEXT("NiagaraMaterialInspector.Expanded");
+const FName MeshOverrideType(TEXT("NiagaraMeshMaterialOverride"));
+
+bool GetExpanded(const FString& Key)
+{
+	bool bExpanded = false;
+	GConfig->GetBool(ExpandedSection, *Key, bExpanded, GEditorPerProjectIni);
+	return bExpanded;
+}
+
+void SetExpanded(const FString& Key, bool bExpanded)
+{
+	GConfig->SetBool(ExpandedSection, *Key, bExpanded, GEditorPerProjectIni);
+	GConfig->Flush(false, GEditorPerProjectIni);
+}
+
+FString MakeSlotKey(const UNiagaraRendererProperties* Renderer, int32 SlotIndex)
+{
+	return FString::Printf(TEXT("%s.%s.%d"),
+		*Renderer->GetOutermost()->GetName(),
+		*Renderer->GetMergeId().ToString(),
+		SlotIndex);
+}
+
+UMaterialInstanceConstant* GetMIC(const TSharedRef<IPropertyHandle>& Property)
+{
+	UObject* Obj = nullptr;
+	Property->GetValue(Obj);
+	return Cast<UMaterialInstanceConstant>(Obj);
+}
+
+struct FEditorInstanceOwner
+{
+	TStrongObjectPtr<UMaterialEditorInstanceConstant> EditorInstance;
+	FDelegateHandle PropertyChangedHandle;
+	FDelegateHandle TransactedHandle;
+
+	~FEditorInstanceOwner()
+	{
+		Reset();
+	}
+
+	void Reset()
+	{
+		if (PropertyChangedHandle.IsValid())
+		{
+			FCoreUObjectDelegates::OnObjectPropertyChanged.Remove(PropertyChangedHandle);
+			PropertyChangedHandle.Reset();
+		}
+		if (TransactedHandle.IsValid())
+		{
+			FCoreUObjectDelegates::OnObjectTransacted.Remove(TransactedHandle);
+			TransactedHandle.Reset();
+		}
+		if (EditorInstance.IsValid())
+		{
+			EditorInstance->SourceInstance = nullptr;
+			EditorInstance->MarkAsGarbage();
+			EditorInstance.Reset();
+		}
+	}
+
+	UMaterialEditorInstanceConstant* Init(UMaterialInstanceConstant* MIC, TWeakPtr<IPropertyUtilities> WeakUtils)
+	{
+		Reset();
+		UMaterialEditorInstanceConstant* Ed = NewObject<UMaterialEditorInstanceConstant>(
+			GetTransientPackage(), NAME_None, RF_Transactional);
+		Ed->bUseOldStyleMICEditorGroups = true;
+		Ed->SetSourceInstance(MIC);
+		EditorInstance.Reset(Ed);
+
+		TWeakObjectPtr<UMaterialEditorInstanceConstant> WeakEd(Ed);
+		PropertyChangedHandle = FCoreUObjectDelegates::OnObjectPropertyChanged.AddLambda(
+			[WeakEd, WeakUtils](UObject* Object, FPropertyChangedEvent& Event)
+			{
+				UMaterialEditorInstanceConstant* EdPtr = WeakEd.Get();
+				if (!EdPtr || !EdPtr->SourceInstance || !Object)
+				{
+					return;
+				}
+				if (Object->GetOuter() == EdPtr)
+				{
+					if (UDEditorParameterValue* Param = Cast<UDEditorParameterValue>(Object))
+					{
+						EdPtr->PostEditChangeProperty(Event);
+						if (Param->IsStaticParameter() && Event.ChangeType != EPropertyChangeType::Interactive)
+						{
+							if (UMaterial* BaseMat = EdPtr->SourceInstance->GetMaterial())
+							{
+								IMaterialEditorModule::Get().GetVisibleMaterialParameters(BaseMat, EdPtr->SourceInstance, EdPtr->VisibleExpressions);
+							}
+							FEditorSupportDelegates::RedrawAllViewports.Broadcast();
+							if (TSharedPtr<IPropertyUtilities> Utils = WeakUtils.Pin())
+							{
+								Utils->ForceRefresh();
+							}
+						}
+					}
+				}
+			});
+
+		TransactedHandle = FCoreUObjectDelegates::OnObjectTransacted.AddLambda(
+			[WeakEd](UObject* Object, const FTransactionObjectEvent&)
+			{
+				UMaterialEditorInstanceConstant* EdPtr = WeakEd.Get();
+				if (EdPtr && EdPtr->SourceInstance && Object && Object->GetOuter() == EdPtr)
+				{
+					EdPtr->CopyToSourceInstance();
+					EdPtr->SourceInstance->PostEditChange();
+					FEditorSupportDelegates::RedrawAllViewports.Broadcast();
+				}
+			});
+
+		return Ed;
+	}
+};
+
+void CustomizeMaterialRow(
+	IDetailPropertyRow& Row,
+	TSharedRef<IPropertyHandle> Property,
+	const FString& SlotKey,
+	UMaterialInstanceConstant* MIC,
+	bool bExpanded,
+	TWeakPtr<IPropertyUtilities> WeakUtils)
+{
+	Property->SetOnPropertyValueChanged(FSimpleDelegate::CreateLambda([WeakUtils]
+	{
+		if (TSharedPtr<IPropertyUtilities> Utils = WeakUtils.Pin())
+		{
+			Utils->ForceRefresh();
+		}
+	}));
+
+	if (!MIC)
+	{
+		return;
+	}
+
+	TSharedPtr<SWidget> NameWidget;
+	TSharedPtr<SWidget> ValueWidget;
+	Row.GetDefaultWidgets(NameWidget, ValueWidget, true);
+
+	TWeakObjectPtr<UMaterialInstanceConstant> WeakMIC(MIC);
+	Row.CustomWidget(false)
+		.NameContent()
+		[
+			NameWidget.ToSharedRef()
+		]
+		.ValueContent()
+		.HAlign(HAlign_Fill)
+		[
+			SNew(SHorizontalBox)
+			+ SHorizontalBox::Slot()
+			.FillWidth(1.f)
+			.VAlign(VAlign_Center)
+			[
+				ValueWidget.ToSharedRef()
+			]
+			+ SHorizontalBox::Slot()
+			.AutoWidth()
+			.VAlign(VAlign_Center)
+			.Padding(3.f, 0.f, 0.f, 0.f)
+			[
+				SNew(SButton)
+				.ButtonStyle(FAppStyle::Get(), "SimpleButton")
+				.ContentPadding(FMargin(4.f, 1.f))
+				.OnClicked_Lambda([SlotKey, bExpanded, WeakUtils]() -> FReply
+				{
+					SetExpanded(SlotKey, !bExpanded);
+					if (TSharedPtr<IPropertyUtilities> Utils = WeakUtils.Pin())
+					{
+						Utils->ForceRefresh();
+					}
+					return FReply::Handled();
+				})
+				[
+					SNew(SHorizontalBox)
+					+ SHorizontalBox::Slot()
+					.AutoWidth()
+					.VAlign(VAlign_Center)
+					[
+						SNew(SImage)
+						.Image(FAppStyle::GetBrush(bExpanded ? "TreeArrow_Expanded" : "TreeArrow_Collapsed"))
+					]
+					+ SHorizontalBox::Slot()
+					.AutoWidth()
+					.VAlign(VAlign_Center)
+					.Padding(2.f, 0.f, 0.f, 0.f)
+					[
+						SNew(STextBlock).Text(INVTEXT("MI"))
+					]
+				]
+			]
+			+ SHorizontalBox::Slot()
+			.AutoWidth()
+			.VAlign(VAlign_Center)
+			.Padding(2.f, 0.f, 0.f, 0.f)
+			[
+				SNew(SButton)
+				.ButtonStyle(FAppStyle::Get(), "SimpleButton")
+				.ContentPadding(FMargin(4.f, 1.f))
+				.Visibility_Lambda([bExpanded, WeakMIC]()
+				{
+					return (bExpanded && WeakMIC.IsValid() && WeakMIC->GetOutermost()->IsDirty())
+						? EVisibility::Visible : EVisibility::Collapsed;
+				})
+				.OnClicked_Lambda([WeakMIC]() -> FReply
+				{
+					if (UMaterialInstanceConstant* Inst = WeakMIC.Get())
+					{
+						UEditorLoadingAndSavingUtils::SavePackages({ Inst->GetOutermost() }, true);
+					}
+					return FReply::Handled();
+				})
+				[
+					SNew(STextBlock).Text(INVTEXT("Save*"))
+				]
+			]
+		];
+}
+
+void AddNativeParameterRow(
+	IDetailGroup& DetailGroup,
+	UDEditorParameterValue* Parameter,
+	UMaterialEditorInstanceConstant* EditorInstance,
+	TWeakPtr<IPropertyUtilities> WeakUtils)
+{
+	FAddPropertyParams AddParams;
+	AddParams.HideRootObjectNode(true);
+	IDetailPropertyRow& PropertyRow = DetailGroup.AddExternalObjectProperty(
+		{ Parameter }, TEXT("ParameterValue"), EPropertyLocation::Default, AddParams);
+
+	TSharedPtr<IPropertyHandle> ValueHandle = PropertyRow.GetPropertyHandle();
+	if (!ValueHandle.IsValid())
+	{
+		return;
+	}
+
+	if (UDEditorScalarParameterValue* ScalarParam = Cast<UDEditorScalarParameterValue>(Parameter))
+	{
+		if (ScalarParam->SliderMax > ScalarParam->SliderMin)
+		{
+			ValueHandle->SetInstanceMetaData(TEXT("UIMin"), FString::Printf(TEXT("%f"), ScalarParam->SliderMin));
+			ValueHandle->SetInstanceMetaData(TEXT("UIMax"), FString::Printf(TEXT("%f"), ScalarParam->SliderMax));
+		}
+	}
+	else if (UDEditorVectorParameterValue* VectorParam = Cast<UDEditorVectorParameterValue>(Parameter))
+	{
+		if (!VectorParam->ChannelNames.R.IsEmpty())
+		{
+			if (TSharedPtr<IPropertyHandle> H = ValueHandle->GetChildHandle(TEXT("R"))) H->SetPropertyDisplayName(VectorParam->ChannelNames.R);
+		}
+		if (!VectorParam->ChannelNames.G.IsEmpty())
+		{
+			if (TSharedPtr<IPropertyHandle> H = ValueHandle->GetChildHandle(TEXT("G"))) H->SetPropertyDisplayName(VectorParam->ChannelNames.G);
+		}
+		if (!VectorParam->ChannelNames.B.IsEmpty())
+		{
+			if (TSharedPtr<IPropertyHandle> H = ValueHandle->GetChildHandle(TEXT("B"))) H->SetPropertyDisplayName(VectorParam->ChannelNames.B);
+		}
+		if (!VectorParam->ChannelNames.A.IsEmpty())
+		{
+			if (TSharedPtr<IPropertyHandle> H = ValueHandle->GetChildHandle(TEXT("A"))) H->SetPropertyDisplayName(VectorParam->ChannelNames.A);
+		}
+	}
+
+	TWeakObjectPtr<UDEditorParameterValue> WeakParam(Parameter);
+	TWeakObjectPtr<UMaterialEditorInstanceConstant> WeakEd(EditorInstance);
+
+	TAttribute<bool> IsOverridden = TAttribute<bool>::CreateLambda([WeakParam]()
+	{
+		return WeakParam.IsValid() && FMaterialPropertyHelpers::IsOverriddenExpression(WeakParam.Get());
+	});
+
+	FOnBooleanValueChanged OnOverrideChanged = FOnBooleanValueChanged::CreateLambda([WeakParam, WeakEd, WeakUtils](bool bNewValue)
+	{
+		UDEditorParameterValue* P = WeakParam.Get();
+		UMaterialEditorInstanceConstant* Ed = WeakEd.Get();
+		if (!P || !Ed)
+		{
+			return;
+		}
+		FMaterialPropertyHelpers::OnOverrideParameter(bNewValue, P, Ed);
+		if (P->IsStaticParameter())
+		{
+			if (UMaterial* BaseMat = Ed->SourceInstance ? Ed->SourceInstance->GetMaterial() : nullptr)
+			{
+				IMaterialEditorModule::Get().GetVisibleMaterialParameters(BaseMat, Ed->SourceInstance, Ed->VisibleExpressions);
+			}
+			if (TSharedPtr<IPropertyUtilities> Utils = WeakUtils.Pin())
+			{
+				Utils->ForceRefresh();
+			}
+		}
+	});
+
+	FResetToDefaultOverride ResetOverride = FResetToDefaultOverride::Create(
+		TAttribute<bool>::CreateLambda([WeakParam, WeakEd]()
+		{
+			return WeakParam.IsValid() && WeakEd.IsValid()
+				&& FMaterialPropertyHelpers::ShouldShowResetToDefault(WeakParam.Get(), WeakEd.Get());
+		}),
+		FSimpleDelegate::CreateLambda([WeakParam, WeakEd]()
+		{
+			if (WeakParam.IsValid() && WeakEd.IsValid())
+			{
+				FMaterialPropertyHelpers::ResetToDefault(WeakParam.Get(), WeakEd.Get());
+			}
+		}));
+
+	PropertyRow
+		.DisplayName(FText::FromName(Parameter->ParameterInfo.Name))
+		.ToolTip(FMaterialPropertyHelpers::GetParameterTooltip(Parameter, EditorInstance))
+		.EditCondition(IsOverridden, OnOverrideChanged)
+		.OverrideResetToDefault(ResetOverride);
+
+	TSharedPtr<SWidget> NameWidget;
+	TSharedPtr<SWidget> ValueWidget;
+	PropertyRow.GetDefaultWidgets(NameWidget, ValueWidget, true);
+
+	if (UDEditorTextureParameterValue* TextureParam = Cast<UDEditorTextureParameterValue>(Parameter))
+	{
+		TWeakObjectPtr<UMaterialExpressionTextureSampleParameter> SamplerExpression;
+		if (UMaterial* BaseMat = EditorInstance->SourceInstance ? EditorInstance->SourceInstance->GetMaterial() : nullptr)
+		{
+			SamplerExpression = BaseMat->FindExpressionByGUID<UMaterialExpressionTextureSampleParameter>(TextureParam->ExpressionId);
+		}
+		ValueWidget = SNew(SObjectPropertyEntryBox)
+			.PropertyHandle(ValueHandle)
+			.AllowedClass(UTexture::StaticClass())
+			.ThumbnailPool(UThumbnailManager::Get().GetSharedThumbnailPool())
+			.OnShouldFilterAsset_Lambda([SamplerExpression](const FAssetData& AssetData)
+			{
+				if (const UMaterialExpressionTextureSampleParameter* Expr = SamplerExpression.Get())
+				{
+					bool bVirtualTextured = false;
+					AssetData.GetTagValue<bool>(TEXT("VirtualTextureStreaming"), bVirtualTextured);
+					return bVirtualTextured != IsVirtualSamplerType(Expr->SamplerType);
+				}
+				return false;
+			});
+	}
+
+	// SNiagaraStack overrides SetEnabled on the outer ValueWidget; wrapping keeps EditCondition dimming intact
+	// and displays the native Reset-to-Default arrow for overridden parent-relative defaults.
+	ValueWidget->SetEnabled(IsOverridden);
+
+	PropertyRow.CustomWidget(true)
+		.NameContent()
+		[
+			NameWidget.ToSharedRef()
+		]
+		.ValueContent()
+		.HAlign(HAlign_Fill)
+		[
+			SNew(SHorizontalBox)
+			+ SHorizontalBox::Slot()
+			.FillWidth(1.f)
+			.VAlign(VAlign_Center)
+			[
+				ValueWidget.ToSharedRef()
+			]
+			+ SHorizontalBox::Slot()
+			.AutoWidth()
+			.VAlign(VAlign_Center)
+			.Padding(3.f, 0.f, 0.f, 0.f)
+			[
+				SNew(SButton)
+				.ButtonStyle(FAppStyle::Get(), "SimpleButton")
+				.ContentPadding(0.f)
+				.Visibility_Lambda([WeakParam, WeakEd]()
+				{
+					return (WeakParam.IsValid() && WeakEd.IsValid()
+						&& FMaterialPropertyHelpers::ShouldShowResetToDefault(WeakParam.Get(), WeakEd.Get()))
+						? EVisibility::Visible : EVisibility::Hidden;
+				})
+				.OnClicked_Lambda([WeakParam, WeakEd]() -> FReply
+				{
+					if (WeakParam.IsValid() && WeakEd.IsValid())
+					{
+						FMaterialPropertyHelpers::ResetToDefault(WeakParam.Get(), WeakEd.Get());
+					}
+					return FReply::Handled();
+				})
+				[
+					SNew(SImage).Image(FAppStyle::GetBrush("PropertyWindow.DiffersFromDefault"))
+				]
+			]
+		];
+}
+
+template <typename TGroupOwner>
+void AddMaterialParameterGroups(
+	TGroupOwner& Owner,
+	UMaterialEditorInstanceConstant* EditorInstance,
+	const FString& GroupKeyPrefix,
+	TWeakPtr<IPropertyUtilities> WeakUtils)
+{
+	for (FEditorParameterGroup& ParameterGroup : EditorInstance->ParameterGroups)
+	{
+		if (ParameterGroup.GroupAssociation != EMaterialParameterAssociation::GlobalParameter
+			|| ParameterGroup.GroupName == FMaterialPropertyHelpers::LayerParamName)
+		{
+			continue;
+		}
+
+		TArray<UDEditorParameterValue*> VisibleParams;
+		for (UDEditorParameterValue* Param : ParameterGroup.Parameters)
+		{
+			if (!Param || Cast<UDEditorMaterialLayersParameterValue>(Param) || FMaterialPropertyHelpers::UsesCustomPrimitiveData(Param))
+			{
+				continue;
+			}
+			if (EditorInstance->VisibleExpressions.Contains(Param->ParameterInfo))
+			{
+				VisibleParams.Add(Param);
+			}
+		}
+
+		if (VisibleParams.IsEmpty())
+		{
+			continue;
+		}
+
+		const FName GroupId(*FString::Printf(TEXT("%s_%s"), *GroupKeyPrefix, *ParameterGroup.GroupName.ToString()));
+		IDetailGroup& DetailGroup = Owner.AddGroup(GroupId, FText::FromName(ParameterGroup.GroupName), true);
+		for (UDEditorParameterValue* Param : VisibleParams)
+		{
+			AddNativeParameterRow(DetailGroup, Param, EditorInstance, WeakUtils);
+		}
+	}
+}
+
+class FRendererDetails : public IDetailCustomization
+{
+	FEditorInstanceOwner EditorOwner;
+
+	void CustomizeDetails(IDetailLayoutBuilder& Builder) override
+	{
+		EditorOwner.Reset();
+
+		TArray<TWeakObjectPtr<UObject>> Objects;
+		Builder.GetObjectsBeingCustomized(Objects);
+		if (Objects.Num() != 1)
+		{
+			return;
+		}
+
+		const UNiagaraRendererProperties* Renderer = Cast<UNiagaraRendererProperties>(Objects[0].Get());
+		if (!Renderer)
+		{
+			return;
+		}
+
+		const TSharedRef<IPropertyHandle> Property = Builder.GetProperty(TEXT("Material"));
+		if (!Property->IsValidHandle())
+		{
+			return;
+		}
+
+		const FName CategoryName = FObjectEditorUtils::GetCategoryFName(Property->GetProperty());
+		IDetailCategoryBuilder& Category = Builder.EditCategory(CategoryName);
+		IDetailPropertyRow& MatRow = Category.AddProperty(Property);
+
+		const FString SlotKey = MakeSlotKey(Renderer, 0);
+		UMaterialInstanceConstant* MIC = GetMIC(Property);
+		const bool bExpanded = MIC != nullptr && GetExpanded(SlotKey);
+		const TWeakPtr<IPropertyUtilities> WeakUtils = Builder.GetPropertyUtilities();
+
+		CustomizeMaterialRow(MatRow, Property, SlotKey, MIC, bExpanded, WeakUtils);
+
+		if (bExpanded && MIC->GetMaterial())
+		{
+			UMaterialEditorInstanceConstant* Ed = EditorOwner.Init(MIC, WeakUtils);
+			for (FEditorParameterGroup& ParameterGroup : Ed->ParameterGroups)
+			{
+				if (ParameterGroup.GroupAssociation != EMaterialParameterAssociation::GlobalParameter
+					|| ParameterGroup.GroupName == FMaterialPropertyHelpers::LayerParamName)
+				{
+					continue;
+				}
+
+				TArray<UDEditorParameterValue*> VisibleParams;
+				for (UDEditorParameterValue* Param : ParameterGroup.Parameters)
+				{
+					if (!Param || Cast<UDEditorMaterialLayersParameterValue>(Param) || FMaterialPropertyHelpers::UsesCustomPrimitiveData(Param))
+					{
+						continue;
+					}
+					if (Ed->VisibleExpressions.Contains(Param->ParameterInfo))
+					{
+						VisibleParams.Add(Param);
+					}
+				}
+
+				if (VisibleParams.IsEmpty())
+				{
+					continue;
+				}
+
+				const FName GroupId(*FString::Printf(TEXT("NMI_%s"), *ParameterGroup.GroupName.ToString()));
+				IDetailGroup& DetailGroup = Category.AddGroup(GroupId, FText::FromName(ParameterGroup.GroupName), false, true);
+				for (UDEditorParameterValue* Param : VisibleParams)
+				{
+					AddNativeParameterRow(DetailGroup, Param, Ed, WeakUtils);
+				}
+			}
+		}
+	}
+};
+
+class FMeshOverrideDetails : public IPropertyTypeCustomization
+{
+	FEditorInstanceOwner EditorOwner;
+
+	void CustomizeHeader(TSharedRef<IPropertyHandle> Struct, FDetailWidgetRow& Header,
+		IPropertyTypeCustomizationUtils&) override
+	{
+		Header.NameContent()[Struct->CreatePropertyNameWidget()];
+	}
+
+	void CustomizeChildren(TSharedRef<IPropertyHandle> Struct, IDetailChildrenBuilder& Children,
+		IPropertyTypeCustomizationUtils& Utils) override
+	{
+		EditorOwner.Reset();
+
+		const TSharedRef<IPropertyHandle> Explicit = Struct->GetChildHandle(
+			GET_MEMBER_NAME_CHECKED(FNiagaraMeshMaterialOverride, ExplicitMat)).ToSharedRef();
+		IDetailPropertyRow& MatRow = Children.AddProperty(Explicit);
+
+		TArray<UObject*> Objects;
+		Struct->GetOuterObjects(Objects);
+		if (Objects.Num() == 1)
+		{
+			if (const UNiagaraRendererProperties* Renderer = Cast<UNiagaraRendererProperties>(Objects[0]))
+			{
+				const int32 Index = Struct->GetIndexInArray();
+				const FString SlotKey = MakeSlotKey(Renderer, Index);
+				UMaterialInstanceConstant* MIC = GetMIC(Explicit);
+				const bool bExpanded = MIC != nullptr && GetExpanded(SlotKey);
+				const TWeakPtr<IPropertyUtilities> WeakUtils = Utils.GetPropertyUtilities();
+
+				CustomizeMaterialRow(MatRow, Explicit, SlotKey, MIC, bExpanded, WeakUtils);
+
+				if (bExpanded && MIC->GetMaterial())
+				{
+					UMaterialEditorInstanceConstant* Ed = EditorOwner.Init(MIC, WeakUtils);
+					AddMaterialParameterGroups(Children, Ed, FString::Printf(TEXT("NMI_%d"), Index), WeakUtils);
+				}
+			}
+		}
+
+		Children.AddProperty(Struct->GetChildHandle(
+			GET_MEMBER_NAME_CHECKED(FNiagaraMeshMaterialOverride, UserParamBinding)).ToSharedRef());
+	}
+};
+
+class FModule : public IModuleInterface
+{
+	TArray<FName> Renderers;
+
+	void StartupModule() override
+	{
+		FPropertyEditorModule& Editor = FModuleManager::LoadModuleChecked<FPropertyEditorModule>("PropertyEditor");
+		Renderers = {
+			UNiagaraSpriteRendererProperties::StaticClass()->GetFName(),
+			UNiagaraRibbonRendererProperties::StaticClass()->GetFName(),
+			UNiagaraDecalRendererProperties::StaticClass()->GetFName()
+		};
+		for (FName Renderer : Renderers)
+		{
+			Editor.RegisterCustomClassLayout(Renderer,
+				FOnGetDetailCustomizationInstance::CreateLambda([] { return MakeShared<FRendererDetails>(); }));
+		}
+		Editor.RegisterCustomPropertyTypeLayout(MeshOverrideType,
+			FOnGetPropertyTypeCustomizationInstance::CreateLambda([] { return MakeShared<FMeshOverrideDetails>(); }));
+		Editor.NotifyCustomizationModuleChanged();
+	}
+
+	void ShutdownModule() override
+	{
+		if (FPropertyEditorModule* Editor = FModuleManager::GetModulePtr<FPropertyEditorModule>("PropertyEditor"))
+		{
+			for (FName Renderer : Renderers)
+			{
+				Editor->UnregisterCustomClassLayout(Renderer);
+			}
+			Editor->UnregisterCustomPropertyTypeLayout(MeshOverrideType);
+			Editor->NotifyCustomizationModuleChanged();
+		}
+	}
+};
+}
+
+IMPLEMENT_MODULE(NiagaraMaterialInspector::FModule, NiagaraMaterialInspector)

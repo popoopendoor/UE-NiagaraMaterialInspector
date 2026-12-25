@@ -1,0 +1,72 @@
+# UE-NiagaraMaterialInspector
+
+[![Unreal Engine](https://img.shields.io/badge/Unreal%20Engine-5.6-blue)](https://www.unrealengine.com/)
+[![Platform](https://img.shields.io/badge/Platform-Win64-lightgrey)]()
+[![License](https://img.shields.io/badge/License-MIT-green)](LICENSE)
+
+一个用于 **Unreal Engine 5（Win64 编辑器）** 的 **Niagara 粒子内嵌材质实例参数调节插件**。
+
+在 Niagara 粒子编辑器中选中渲染器时，无需双击打开材质实例编辑器，点击材质槽位右侧的 **`MI`** 按钮即可直接在 Niagara 面板中展开与 UE 原生材质实例编辑器一致的参数分组，实时调整参数并立即在视口预览效果。
+
+---
+
+## 核心特性
+
+- **支持 4 种常用 Niagara 渲染器**：
+  - `Sprite Renderer`（`Material`）
+  - `Ribbon Renderer`（`Material`）
+  - `Decal Renderer`（`Material`）
+  - `Mesh Renderer`（`OverrideMaterials` 数组的每个材质槽位均可独立展开）
+- **100% UE 原生材质实例参数 UI**：
+  - 直接基于官方 `UMaterialEditorInstanceConstant` 与 `FMaterialPropertyHelpers`，将材质分组与参数作为原生 `IDetailGroup` / `IDetailPropertyRow` 注入 Niagara Stack。
+  - 原生支持 Scalar（含 Slider Min/Max）、Vector（原生拾色器 + 可展开 R/G/B/A 通道及自定义通道名）、Texture（含缩略图与 VT 采样过滤）、Static Switch、覆写勾选与未覆写置灰、重置为父级默认值、Ctrl+Z / Ctrl+Y 撤销重做。
+  - 每个参数为 Niagara 虚拟化列表中的独立原生行，支持流畅滚轮滚动以及 Niagara 顶部自带搜索框过滤。
+- **懒加载与展开状态持久化**：
+  - 默认收起，未展开时不创建任何参数对象与控件，零额外开销。
+  - 按 `(粒子资产 + 渲染器 MergeId + 材质槽位索引)` 记录展开状态到本地 `GEditorPerProjectIni`，再次选中或重新打开粒子时自动保持展开，**不会标脏 Niagara 资产**。
+- **快捷保存材质实例**：
+  - 展开状态下若当前 `MaterialInstanceConstant` 存在未保存修改，材质行右侧会出现 `Save*` 按钮，可直接一键保存该材质实例。
+
+---
+
+## 环境要求
+
+- **Unreal Engine**：5.6（Win64 Editor，源码亦兼容相近 UE5 版本重新编译）
+
+---
+
+## 安装方式
+
+### 方式一：直接使用预编译包（推荐蓝图项目 / UE 5.6）
+1. 前往 [Releases](https://github.com/popoopendoor/UE-NiagaraMaterialInspector/releases) 下载最新版本预编译压缩包（如 `NiagaraMaterialInspector-UE5.6-Win64-v1.0.0.zip`）。
+2. 解压到项目 `Plugins/` 目录下，确保路径结构为：
+   ```text
+   <YourProject>/Plugins/NiagaraMaterialInspector/NiagaraMaterialInspector.uplugin
+   ```
+3. 启动 Unreal Editor 即可自动启用插件。
+
+### 方式二：从源码编译（C++ 项目或其他 UE5 版本）
+1. 将本仓库克隆到项目插件目录：
+   ```bash
+   git clone https://github.com/popoopendoor/UE-NiagaraMaterialInspector.git Plugins/NiagaraMaterialInspector
+   ```
+2. 重新生成工程文件并编译，或使用 UE 自带的 `RunUAT BuildPlugin` 编译：
+   ```powershell
+   & "<UE_DIR>\Engine\Build\BatchFiles\RunUAT.bat" BuildPlugin `
+     -Plugin="<ProjectDir>\Plugins\NiagaraMaterialInspector\NiagaraMaterialInspector.uplugin" `
+     -Package="<OutputDir>" -TargetPlatforms=Win64 -Rocket
+   ```
+
+---
+
+## 使用方法
+
+1. 打开任意 Niagara System 资产并选中 `Sprite` / `Ribbon` / `Mesh` / `Decal` 渲染器。
+2. 确保渲染器材质槽位引用的是材质实例（`MaterialInstanceConstant`）。
+3. 点击材质行右侧的 **`MI`** 按钮展开或收起原生参数列表；修改参数后 Niagara 预览视口会实时更新，点击右侧 **`Save*`** 可直接保存材质实例资产。
+
+---
+
+## 许可证
+
+本项目采用 [MIT License](LICENSE) 开源。

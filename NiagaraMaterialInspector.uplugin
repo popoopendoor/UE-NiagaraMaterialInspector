@@ -1,0 +1,17 @@
+{
+    "FileVersion": 3,
+    "Version": 1,
+    "VersionName": "1.0",
+    "FriendlyName": "Niagara Material Inspector",
+    "Description": "Edit material instances inline on Niagara renderers.",
+    "Category": "FX",
+    "CreatedBy": "HarryPopo",
+    "CreatedByURL": "https://github.com/popoopendoor",
+    "EnabledByDefault": true,
+    "Modules": [
+        { "Name": "NiagaraMaterialInspector", "Type": "Editor", "LoadingPhase": "PostEngineInit" }
+    ],
+    "Plugins": [
+        { "Name": "Niagara", "Enabled": true }
+    ]
+}
