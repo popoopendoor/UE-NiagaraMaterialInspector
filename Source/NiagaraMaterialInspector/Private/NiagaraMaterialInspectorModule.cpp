@@ -1,3 +1,9 @@
+// Workaround for UE 5.3/5.4 ConcurrentLinearAllocator.h with MSVC 14.44+ (which ships <sanitizer/asan_interface.h> without __has_feature).
+#if defined(_MSC_VER) && !defined(__clang__) && !defined(__has_feature)
+#define __has_feature(x) 0
+#endif
+
+#include "Containers/Ticker.h"
 #include "DetailCategoryBuilder.h"
 #include "DetailLayoutBuilder.h"
 #include "DetailWidgetRow.h"
@@ -24,17 +30,21 @@
 #include "Misc/ConfigCacheIni.h"
 #include "Misc/TransactionObjectEvent.h"
 #include "NiagaraDecalRendererProperties.h"
+#include "NiagaraEmitter.h"
 #include "NiagaraMeshRendererProperties.h"
 #include "NiagaraRibbonRendererProperties.h"
 #include "NiagaraSpriteRendererProperties.h"
+#include "NiagaraSystem.h"
 #include "ObjectEditorUtils.h"
 #include "PropertyCustomizationHelpers.h"
 #include "PropertyEditorModule.h"
 #include "PropertyHandle.h"
 #include "RenderUtils.h"
-#include "Runtime/Launch/Resources/Version.h"
 #include "ThumbnailRendering/ThumbnailManager.h"
+#include "UObject/ObjectSaveContext.h"
+#include "UObject/Package.h"
 #include "UObject/StrongObjectPtr.h"
+#include "UObject/UObjectHash.h"
 #include "Widgets/Images/SImage.h"
 #include "Widgets/Input/SButton.h"
 #include "Widgets/SBoxPanel.h"
@@ -73,19 +83,30 @@ UMaterialInstanceConstant* GetMIC(const TSharedRef<IPropertyHandle>& Property)
 	return Cast<UMaterialInstanceConstant>(Obj);
 }
 
-bool UsesCustomPrimitiveData(const UDEditorParameterValue* Param)
+bool UsesCustomPrimitiveData(const UMaterialInterface* Material, const UDEditorParameterValue* Param)
 {
-#if ENGINE_MAJOR_VERSION > 5 || (ENGINE_MAJOR_VERSION == 5 && ENGINE_MINOR_VERSION >= 4)
-	if (const UDEditorScalarParameterValue* Scalar = Cast<UDEditorScalarParameterValue>(Param))
+	if (!Material)
 	{
-		return Scalar->bUseCustomPrimitiveData;
+		return false;
 	}
-	if (const UDEditorVectorParameterValue* Vector = Cast<UDEditorVectorParameterValue>(Param))
+
+	EMaterialParameterType Type;
+	if (Param->IsA<UDEditorScalarParameterValue>())
 	{
-		return Vector->bUseCustomPrimitiveData;
+		Type = EMaterialParameterType::Scalar;
 	}
-#endif
-	return false;
+	else if (Param->IsA<UDEditorVectorParameterValue>())
+	{
+		Type = EMaterialParameterType::Vector;
+	}
+	else
+	{
+		return false;
+	}
+
+	FMaterialParameterMetadata Meta;
+	return Material->GetParameterDefaultValue(Type, Param->ParameterInfo, Meta)
+		&& Meta.PrimitiveDataIndex != INDEX_NONE;
 }
 
 struct FEditorInstanceOwner
@@ -527,7 +548,7 @@ void AddMaterialParameterGroups(
 		TArray<UDEditorParameterValue*> VisibleParams;
 		for (UDEditorParameterValue* Param : ParameterGroup.Parameters)
 		{
-			if (!Param || Cast<UDEditorMaterialLayersParameterValue>(Param) || UsesCustomPrimitiveData(Param))
+			if (!Param || Cast<UDEditorMaterialLayersParameterValue>(Param) || UsesCustomPrimitiveData(EditorInstance->SourceInstance, Param))
 			{
 				continue;
 			}
@@ -640,9 +661,160 @@ class FMeshOverrideDetails : public IPropertyTypeCustomization
 	}
 };
 
+void CollectMaterialPackage(
+	const UMaterialInterface* Mat,
+	const UPackage* SavedPackage,
+	TArray<TWeakObjectPtr<UPackage>>& OutPackages)
+{
+	while (Mat && !Mat->IsAsset())
+	{
+		const UMaterialInstance* MI = Cast<UMaterialInstance>(Mat);
+		if (!MI)
+		{
+			return;
+		}
+		Mat = MI->Parent;
+	}
+	if (!Mat)
+	{
+		return;
+	}
+	UPackage* MatPkg = Mat->GetOutermost();
+	if (!MatPkg || MatPkg == SavedPackage || !MatPkg->IsDirty()
+		|| MatPkg->HasAnyPackageFlags(PKG_PlayInEditor | PKG_CompiledIn))
+	{
+		return;
+	}
+	OutPackages.AddUnique(MatPkg);
+}
+
+void CollectRendererMaterials(
+	const UNiagaraRendererProperties* Renderer,
+	const UPackage* SavedPackage,
+	TArray<TWeakObjectPtr<UPackage>>& OutPackages)
+{
+	if (!Renderer)
+	{
+		return;
+	}
+
+	TArray<UMaterialInterface*> UsedMaterials;
+	Renderer->GetUsedMaterials(nullptr, UsedMaterials);
+	for (const UMaterialInterface* Mat : UsedMaterials)
+	{
+		CollectMaterialPackage(Mat, SavedPackage, OutPackages);
+	}
+
+	if (const UNiagaraSpriteRendererProperties* Sprite = Cast<UNiagaraSpriteRendererProperties>(Renderer))
+	{
+		CollectMaterialPackage(Sprite->Material, SavedPackage, OutPackages);
+	}
+	else if (const UNiagaraRibbonRendererProperties* Ribbon = Cast<UNiagaraRibbonRendererProperties>(Renderer))
+	{
+		CollectMaterialPackage(Ribbon->Material, SavedPackage, OutPackages);
+	}
+	else if (const UNiagaraDecalRendererProperties* Decal = Cast<UNiagaraDecalRendererProperties>(Renderer))
+	{
+		CollectMaterialPackage(Decal->Material, SavedPackage, OutPackages);
+	}
+	else if (const UNiagaraMeshRendererProperties* Mesh = Cast<UNiagaraMeshRendererProperties>(Renderer))
+	{
+		for (const FNiagaraMeshMaterialOverride& Override : Mesh->OverrideMaterials)
+		{
+			CollectMaterialPackage(Override.ExplicitMat, SavedPackage, OutPackages);
+		}
+	}
+}
+
+void CollectNiagaraDirtyMaterialPackages(UPackage* SavedPackage, TArray<TWeakObjectPtr<UPackage>>& OutPackages)
+{
+	ForEachObjectWithPackage(SavedPackage, [SavedPackage, &OutPackages](UObject* Obj)
+	{
+		if (const UNiagaraSystem* System = Cast<UNiagaraSystem>(Obj))
+		{
+			for (const FNiagaraEmitterHandle& Handle : System->GetEmitterHandles())
+			{
+				if (const FVersionedNiagaraEmitterData* Data = Handle.GetEmitterData())
+				{
+					for (const UNiagaraRendererProperties* Renderer : Data->GetRenderers())
+					{
+						CollectRendererMaterials(Renderer, SavedPackage, OutPackages);
+					}
+				}
+			}
+			for (const UObject* ParamObj : System->GetExposedParameters().GetUObjects())
+			{
+				CollectMaterialPackage(Cast<UMaterialInterface>(ParamObj), SavedPackage, OutPackages);
+			}
+		}
+		else if (const UNiagaraEmitter* Emitter = Cast<UNiagaraEmitter>(Obj))
+		{
+			Emitter->ForEachVersionData([SavedPackage, &OutPackages](const FVersionedNiagaraEmitterData& Data)
+			{
+				for (const UNiagaraRendererProperties* Renderer : Data.GetRenderers())
+				{
+					CollectRendererMaterials(Renderer, SavedPackage, OutPackages);
+				}
+			});
+		}
+		return true;
+	}, false);
+}
+
 class FModule : public IModuleInterface
 {
 	TArray<FName> Renderers;
+	FDelegateHandle PackageSavedHandle;
+	FTSTicker::FDelegateHandle SaveTickerHandle;
+	TArray<TWeakObjectPtr<UPackage>> PendingMaterialPackages;
+
+	void OnPackageSaved(const FString&, UPackage* Package, FObjectPostSaveContext SaveContext)
+	{
+		if (!Package
+			|| !GIsEditor
+			|| IsRunningCommandlet()
+			|| SaveContext.IsCooking()
+			|| SaveContext.IsProceduralSave()
+			|| (SaveContext.GetSaveFlags() & SAVE_FromAutosave) != 0)
+		{
+			return;
+		}
+
+		const int32 PrevCount = PendingMaterialPackages.Num();
+		CollectNiagaraDirtyMaterialPackages(Package, PendingMaterialPackages);
+		if (PendingMaterialPackages.Num() > PrevCount && !SaveTickerHandle.IsValid())
+		{
+			SaveTickerHandle = FTSTicker::GetCoreTicker().AddTicker(
+				FTickerDelegate::CreateRaw(this, &FModule::FlushPendingMaterialSaves));
+		}
+	}
+
+	bool FlushPendingMaterialSaves(float)
+	{
+		SaveTickerHandle.Reset();
+
+		TArray<TWeakObjectPtr<UPackage>> Queued = MoveTemp(PendingMaterialPackages);
+		PendingMaterialPackages.Reset();
+
+		TArray<UPackage*> PackagesToSave;
+		PackagesToSave.Reserve(Queued.Num());
+		for (const TWeakObjectPtr<UPackage>& WeakPkg : Queued)
+		{
+			if (UPackage* Pkg = WeakPkg.Get())
+			{
+				if (Pkg->IsDirty())
+				{
+					PackagesToSave.AddUnique(Pkg);
+				}
+			}
+		}
+
+		if (PackagesToSave.Num() > 0)
+		{
+			UEditorLoadingAndSavingUtils::SavePackages(PackagesToSave, true);
+		}
+		return false;
+	}
 
 	void StartupModule() override
 	{
@@ -660,10 +832,24 @@ class FModule : public IModuleInterface
 		Editor.RegisterCustomPropertyTypeLayout(MeshOverrideType,
 			FOnGetPropertyTypeCustomizationInstance::CreateLambda([] { return MakeShared<FMeshOverrideDetails>(); }));
 		Editor.NotifyCustomizationModuleChanged();
+
+		PackageSavedHandle = UPackage::PackageSavedWithContextEvent.AddRaw(this, &FModule::OnPackageSaved);
 	}
 
 	void ShutdownModule() override
 	{
+		if (PackageSavedHandle.IsValid())
+		{
+			UPackage::PackageSavedWithContextEvent.Remove(PackageSavedHandle);
+			PackageSavedHandle.Reset();
+		}
+		if (SaveTickerHandle.IsValid())
+		{
+			FTSTicker::GetCoreTicker().RemoveTicker(SaveTickerHandle);
+			SaveTickerHandle.Reset();
+		}
+		PendingMaterialPackages.Reset();
+
 		if (FPropertyEditorModule* Editor = FModuleManager::GetModulePtr<FPropertyEditorModule>("PropertyEditor"))
 		{
 			for (FName Renderer : Renderers)

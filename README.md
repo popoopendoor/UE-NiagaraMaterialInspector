@@ -26,8 +26,9 @@
 - **懒加载与展开状态持久化**：
   - 默认收起，未展开时不创建任何参数对象与控件，零额外开销。
   - 按 `(粒子资产 + 渲染器 MergeId + 材质槽位索引)` 记录展开状态到本地 `GEditorPerProjectIni`，再次选中或重新打开粒子时自动保持展开，**不会标脏 Niagara 资产**。
-- **快捷保存材质实例**：
-  - 展开状态下若当前 `MaterialInstanceConstant` 存在未保存修改，材质行右侧会出现 `Save*` 按钮，可直接一键保存该材质实例。
+- **保存粒子时自动同步保存未保存的材质**：
+  - 保存 Niagara System（`NS`）或 Niagara Emitter（`NE`）时，会自动检测并保存该粒子下所有渲染器（Sprite / Ribbon / Decal / Mesh 及其覆写槽位等）与暴露参数中仍处于未保存（Dirty）状态的材质及材质实例资产。
+  - 展开状态下材质行右侧仍保留 `Save*` 按钮，支持单独保存某个材质实例；Cooking、命令行任务及引擎自动备份（AutoSave）不会触发连带保存。
 
 ---
 
@@ -45,9 +46,9 @@
 
 ### 方式一：直接使用预编译包（推荐蓝图项目）
 1. 前往 [Releases](https://github.com/popoopendoor/UE-NiagaraMaterialInspector/releases) 按你的引擎版本下载对应压缩包：
-   - `NiagaraMaterialInspector-UE5.3.x-Win64-v1.0.1.zip`
-   - `NiagaraMaterialInspector-UE5.6.x-Win64-v1.0.1.zip`
-   - `NiagaraMaterialInspector-UE5.7.x-Win64-v1.0.1.zip`
+   - `NiagaraMaterialInspector-UE5.3.x-Win64-v1.1.0.zip`
+   - `NiagaraMaterialInspector-UE5.6.x-Win64-v1.1.0.zip`
+   - `NiagaraMaterialInspector-UE5.7.x-Win64-v1.1.0.zip`
 2. 解压到项目 `Plugins/` 目录下，确保路径结构为：
    ```text
    <YourProject>/Plugins/NiagaraMaterialInspector/NiagaraMaterialInspector.uplugin
@@ -72,7 +73,7 @@
 
 1. 打开任意 Niagara System 资产并选中 `Sprite` / `Ribbon` / `Mesh` / `Decal` 渲染器。
 2. 确保渲染器材质槽位引用的是材质实例（`MaterialInstanceConstant`）。
-3. 点击材质行右侧的 **`MI`** 按钮展开或收起原生参数列表；修改参数后 Niagara 预览视口会实时更新，点击右侧 **`Save*`** 可直接保存材质实例资产。
+3. 点击材质行右侧的 **`MI`** 按钮展开或收起原生参数列表；修改参数后 Niagara 预览视口会实时更新。保存当前 Niagara 粒子（`Ctrl+S`）时会自动一并保存粒子中所有未保存的材质，也可点击材质行右侧 **`Save*`** 单独保存。
 
 ---
 
