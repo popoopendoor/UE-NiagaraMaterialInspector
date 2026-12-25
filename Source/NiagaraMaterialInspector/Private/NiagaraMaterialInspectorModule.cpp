@@ -5,8 +5,8 @@
 #include "Engine/Texture.h"
 #include "FileHelpers.h"
 #include "IDetailChildrenBuilder.h"
+#include "IDetailCustomNodeBuilder.h"
 #include "IDetailCustomization.h"
-#include "IDetailGroup.h"
 #include "IDetailPropertyRow.h"
 #include "IPropertyTypeCustomization.h"
 #include "IPropertyUtilities.h"
@@ -32,6 +32,7 @@
 #include "PropertyEditorModule.h"
 #include "PropertyHandle.h"
 #include "RenderUtils.h"
+#include "Runtime/Launch/Resources/Version.h"
 #include "ThumbnailRendering/ThumbnailManager.h"
 #include "UObject/StrongObjectPtr.h"
 #include "Widgets/Images/SImage.h"
@@ -70,6 +71,21 @@ UMaterialInstanceConstant* GetMIC(const TSharedRef<IPropertyHandle>& Property)
 	UObject* Obj = nullptr;
 	Property->GetValue(Obj);
 	return Cast<UMaterialInstanceConstant>(Obj);
+}
+
+bool UsesCustomPrimitiveData(const UDEditorParameterValue* Param)
+{
+#if ENGINE_MAJOR_VERSION > 5 || (ENGINE_MAJOR_VERSION == 5 && ENGINE_MINOR_VERSION >= 4)
+	if (const UDEditorScalarParameterValue* Scalar = Cast<UDEditorScalarParameterValue>(Param))
+	{
+		return Scalar->bUseCustomPrimitiveData;
+	}
+	if (const UDEditorVectorParameterValue* Vector = Cast<UDEditorVectorParameterValue>(Param))
+	{
+		return Vector->bUseCustomPrimitiveData;
+	}
+#endif
+	return false;
 }
 
 struct FEditorInstanceOwner
@@ -263,16 +279,21 @@ void CustomizeMaterialRow(
 }
 
 void AddNativeParameterRow(
-	IDetailGroup& DetailGroup,
+	IDetailChildrenBuilder& ChildrenBuilder,
 	UDEditorParameterValue* Parameter,
 	UMaterialEditorInstanceConstant* EditorInstance,
 	TWeakPtr<IPropertyUtilities> WeakUtils)
 {
 	FAddPropertyParams AddParams;
 	AddParams.HideRootObjectNode(true);
-	IDetailPropertyRow& PropertyRow = DetailGroup.AddExternalObjectProperty(
-		{ Parameter }, TEXT("ParameterValue"), EPropertyLocation::Default, AddParams);
+	IDetailPropertyRow* PropertyRowPtr = ChildrenBuilder.AddExternalObjectProperty(
+		{ Parameter }, TEXT("ParameterValue"), AddParams);
+	if (!PropertyRowPtr)
+	{
+		return;
+	}
 
+	IDetailPropertyRow& PropertyRow = *PropertyRowPtr;
 	TSharedPtr<IPropertyHandle> ValueHandle = PropertyRow.GetPropertyHandle();
 	if (!ValueHandle.IsValid())
 	{
@@ -357,6 +378,9 @@ void AddNativeParameterRow(
 		.EditCondition(IsOverridden, OnOverrideChanged)
 		.OverrideResetToDefault(ResetOverride);
 
+	// Prevent SNiagaraStack from adding a second CDO-based reset arrow alongside our parent-relative reset arrow.
+	ValueHandle->MarkResetToDefaultCustomized();
+
 	TSharedPtr<SWidget> NameWidget;
 	TSharedPtr<SWidget> ValueWidget;
 	PropertyRow.GetDefaultWidgets(NameWidget, ValueWidget, true);
@@ -384,8 +408,7 @@ void AddNativeParameterRow(
 			});
 	}
 
-	// SNiagaraStack overrides SetEnabled on the outer ValueWidget; wrapping keeps EditCondition dimming intact
-	// and displays the native Reset-to-Default arrow for overridden parent-relative defaults.
+	// SNiagaraStack overrides SetEnabled on the outer ValueWidget; wrapping keeps EditCondition dimming intact.
 	ValueWidget->SetEnabled(IsOverridden);
 
 	PropertyRow.CustomWidget(true)
@@ -432,9 +455,63 @@ void AddNativeParameterRow(
 		];
 }
 
-template <typename TGroupOwner>
+class FParameterGroupBuilder : public IDetailCustomNodeBuilder
+{
+public:
+	FParameterGroupBuilder(
+		FName InGroupId,
+		FText InDisplayName,
+		TArray<UDEditorParameterValue*> InParams,
+		UMaterialEditorInstanceConstant* InEditorInstance,
+		TWeakPtr<IPropertyUtilities> InWeakUtils)
+		: GroupId(InGroupId)
+		, DisplayName(MoveTemp(InDisplayName))
+		, Params(MoveTemp(InParams))
+		, EditorInstance(InEditorInstance)
+		, WeakUtils(InWeakUtils)
+	{
+	}
+
+	void GenerateHeaderRowContent(FDetailWidgetRow& NodeRow) override
+	{
+		NodeRow.NameContent()
+		[
+			SNew(STextBlock)
+			.Font(IDetailLayoutBuilder::GetDetailFont())
+			.Text(DisplayName)
+		];
+	}
+
+	void GenerateChildContent(IDetailChildrenBuilder& ChildrenBuilder) override
+	{
+		UMaterialEditorInstanceConstant* Ed = EditorInstance.Get();
+		if (!Ed)
+		{
+			return;
+		}
+		for (UDEditorParameterValue* Param : Params)
+		{
+			if (Param)
+			{
+				AddNativeParameterRow(ChildrenBuilder, Param, Ed, WeakUtils);
+			}
+		}
+	}
+
+	bool InitiallyCollapsed() const override { return false; }
+	FName GetName() const override { return GroupId; }
+
+private:
+	FName GroupId;
+	FText DisplayName;
+	TArray<UDEditorParameterValue*> Params;
+	TWeakObjectPtr<UMaterialEditorInstanceConstant> EditorInstance;
+	TWeakPtr<IPropertyUtilities> WeakUtils;
+};
+
+template <typename TBuilderOwner>
 void AddMaterialParameterGroups(
-	TGroupOwner& Owner,
+	TBuilderOwner& Owner,
 	UMaterialEditorInstanceConstant* EditorInstance,
 	const FString& GroupKeyPrefix,
 	TWeakPtr<IPropertyUtilities> WeakUtils)
@@ -450,7 +527,7 @@ void AddMaterialParameterGroups(
 		TArray<UDEditorParameterValue*> VisibleParams;
 		for (UDEditorParameterValue* Param : ParameterGroup.Parameters)
 		{
-			if (!Param || Cast<UDEditorMaterialLayersParameterValue>(Param) || FMaterialPropertyHelpers::UsesCustomPrimitiveData(Param))
+			if (!Param || Cast<UDEditorMaterialLayersParameterValue>(Param) || UsesCustomPrimitiveData(Param))
 			{
 				continue;
 			}
@@ -466,11 +543,8 @@ void AddMaterialParameterGroups(
 		}
 
 		const FName GroupId(*FString::Printf(TEXT("%s_%s"), *GroupKeyPrefix, *ParameterGroup.GroupName.ToString()));
-		IDetailGroup& DetailGroup = Owner.AddGroup(GroupId, FText::FromName(ParameterGroup.GroupName), true);
-		for (UDEditorParameterValue* Param : VisibleParams)
-		{
-			AddNativeParameterRow(DetailGroup, Param, EditorInstance, WeakUtils);
-		}
+		Owner.AddCustomBuilder(MakeShared<FParameterGroupBuilder>(
+			GroupId, FText::FromName(ParameterGroup.GroupName), MoveTemp(VisibleParams), EditorInstance, WeakUtils));
 	}
 }
 
@@ -515,39 +589,7 @@ class FRendererDetails : public IDetailCustomization
 		if (bExpanded && MIC->GetMaterial())
 		{
 			UMaterialEditorInstanceConstant* Ed = EditorOwner.Init(MIC, WeakUtils);
-			for (FEditorParameterGroup& ParameterGroup : Ed->ParameterGroups)
-			{
-				if (ParameterGroup.GroupAssociation != EMaterialParameterAssociation::GlobalParameter
-					|| ParameterGroup.GroupName == FMaterialPropertyHelpers::LayerParamName)
-				{
-					continue;
-				}
-
-				TArray<UDEditorParameterValue*> VisibleParams;
-				for (UDEditorParameterValue* Param : ParameterGroup.Parameters)
-				{
-					if (!Param || Cast<UDEditorMaterialLayersParameterValue>(Param) || FMaterialPropertyHelpers::UsesCustomPrimitiveData(Param))
-					{
-						continue;
-					}
-					if (Ed->VisibleExpressions.Contains(Param->ParameterInfo))
-					{
-						VisibleParams.Add(Param);
-					}
-				}
-
-				if (VisibleParams.IsEmpty())
-				{
-					continue;
-				}
-
-				const FName GroupId(*FString::Printf(TEXT("NMI_%s"), *ParameterGroup.GroupName.ToString()));
-				IDetailGroup& DetailGroup = Category.AddGroup(GroupId, FText::FromName(ParameterGroup.GroupName), false, true);
-				for (UDEditorParameterValue* Param : VisibleParams)
-				{
-					AddNativeParameterRow(DetailGroup, Param, Ed, WeakUtils);
-				}
-			}
+			AddMaterialParameterGroups(Category, Ed, TEXT("NMI"), WeakUtils);
 		}
 	}
 };

@@ -1,6 +1,6 @@
 # UE-NiagaraMaterialInspector
 
-[![Unreal Engine](https://img.shields.io/badge/Unreal%20Engine-5.6-blue)](https://www.unrealengine.com/)
+[![Unreal Engine](https://img.shields.io/badge/Unreal%20Engine-5.3%20%7C%205.6%20%7C%205.7-blue)](https://www.unrealengine.com/)
 [![Platform](https://img.shields.io/badge/Platform-Win64-lightgrey)]()
 [![License](https://img.shields.io/badge/License-MIT-green)](LICENSE)
 
@@ -33,14 +33,21 @@
 
 ## 环境要求
 
-- **Unreal Engine**：5.6（Win64 Editor，源码亦兼容相近 UE5 版本重新编译）
+- **预编译包直接支持（官方 Epic Launcher Win64 Editor）**：
+  - `UE 5.3.x`（通用 5.3.0 ~ 5.3.2）
+  - `UE 5.6.x`（通用 5.6.0 ~ 5.6.1）
+  - `UE 5.7.x`（通用 5.7.0 ~ 5.7.4）
+- **其他 UE5 版本（如 5.4 / 5.5 / 源码版引擎）**：同一份 C++ 源码直接兼容，拉源码用 `RunUAT BuildPlugin` 或工程编译即可。
 
 ---
 
 ## 安装方式
 
-### 方式一：直接使用预编译包（推荐蓝图项目 / UE 5.6）
-1. 前往 [Releases](https://github.com/popoopendoor/UE-NiagaraMaterialInspector/releases) 下载最新版本预编译压缩包（如 `NiagaraMaterialInspector-UE5.6-Win64-v1.0.0.zip`）。
+### 方式一：直接使用预编译包（推荐蓝图项目）
+1. 前往 [Releases](https://github.com/popoopendoor/UE-NiagaraMaterialInspector/releases) 按你的引擎版本下载对应压缩包：
+   - `NiagaraMaterialInspector-UE5.3.x-Win64-v1.0.1.zip`
+   - `NiagaraMaterialInspector-UE5.6.x-Win64-v1.0.1.zip`
+   - `NiagaraMaterialInspector-UE5.7.x-Win64-v1.0.1.zip`
 2. 解压到项目 `Plugins/` 目录下，确保路径结构为：
    ```text
    <YourProject>/Plugins/NiagaraMaterialInspector/NiagaraMaterialInspector.uplugin
