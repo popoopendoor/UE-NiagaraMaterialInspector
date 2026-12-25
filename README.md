@@ -4,6 +4,8 @@
 [![Platform](https://img.shields.io/badge/Platform-Win64-lightgrey)]()
 [![License](https://img.shields.io/badge/License-MIT-green)](LICENSE)
 
+![UE-NiagaraMaterialInspector Cover](Resources/Cover.png)
+
 一个用于 **Unreal Engine 5（Win64 编辑器）** 的 **Niagara 粒子内嵌材质实例参数调节插件**。
 
 在 Niagara 粒子编辑器中选中渲染器时，无需双击打开材质实例编辑器，点击材质槽位右侧的 **`MI`** 按钮即可直接在 Niagara 面板中展开与 UE 原生材质实例编辑器一致的参数分组，实时调整参数并立即在视口预览效果。
